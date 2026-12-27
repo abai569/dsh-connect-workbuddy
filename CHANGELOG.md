@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.43.6
+
+### Compatibility
+
+- 放宽 `engines.dsh` 与 `@deepseek-ai/dsh-*` peer/dev 依赖上限到 `<0.5.0-0`，兼容 DSH `0.4.0-rc.1`，同时保持对 `0.3.0-rc.5` 的兼容。
+- `MessageSourceMap` 模块扩展声明迁至 `@deepseek-ai/dsh-llm/types`，对齐 0.4 的 LLM 类型映射入口变更。
+
 ## 5.43.5
 
 ### Fixes
