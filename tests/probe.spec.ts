@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { SERVER_ERROR_COOLDOWN_MS } from '../src/account-pool.ts'
 import {
   cooldownOf,
   creditOfStream,
@@ -269,6 +270,11 @@ describe('cooldownOf', () => {
     expect(result.retryAtMs).toBeUndefined()
     expect(result.retrySource).toBeUndefined()
     expect('retryAtMs' in result).toBe(false)
+  })
+
+  it('gives a 10-minute local cooldown to an upstream server error', () => {
+    const result = cooldownOf({ outcome: 'unavailable', retryAfter: null, nowMs: NOW })
+    expect(result).toEqual({ retryAtMs: NOW + SERVER_ERROR_COOLDOWN_MS })
   })
 
   it('does not borrow the quota refresh point for a rate limit', () => {

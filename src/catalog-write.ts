@@ -39,6 +39,7 @@
  */
 
 import {
+  accountsMapOf,
   nextAccountsSelection,
   regionPinsAccount,
   regionsFieldIsCorrupt,
@@ -306,4 +307,57 @@ export async function clearRegionAccountSelection(
     undefined,
   )
   return true
+}
+
+/**
+ * Re-point a region's persisted account pin when it fell OUTSIDE the pool.
+ *
+ * Editing pool membership (`memberAccountIds`) never touched `accounts.<region>`,
+ * so a saved pin that was unchecked stayed in settings. The next time rotation
+ * was cleared (a membership edit, a manual test, a mode change), the store fell
+ * back to that out-of-pool pin and the card showed「当前使用」for an account the
+ * pool would never pick — the user had to ask for the settings file to be edited
+ * by hand to make the two agree.
+ *
+ * CONSERVATIVE BY CONTRACT: this writes ONLY when the persisted pin names an
+ * account that is NOT in `memberIds`, and writes the pool's own `replacement`
+ * (the winner `applyPoolSelection` just chose). A pin that is still a member —
+ * including one the user chose by hand — is NEVER overwritten, so「换账号等于
+ * 换人计费」holds and the pool off path is untouched. Also serialized through
+ * {@link serializeRegionWrite}, re-reading the authoritative document inside the
+ * chain so a concurrent settings save cannot be clobbered.
+ *
+ * FAIL-SOFT: returns false without writing when there is no service, no members,
+ * no replacement, no out-of-pool pin, or the service rejects.
+ */
+export async function repairOutsideRegionAccountSelection(
+  service: HostSettingsService | undefined,
+  ns: string,
+  region: WorkBuddyRegion,
+  memberIds: readonly string[],
+  replacement: string,
+  legacyAccountId?: string,
+  legacyRegion?: WorkBuddyRegion,
+): Promise<boolean> {
+  if (service === undefined || memberIds.length === 0 || replacement === '') return false
+  const outside = (section: unknown): string | undefined => {
+    const configured = accountsMapOf(section)[region]
+    const pinned = typeof configured === 'string'
+      ? configured
+      : legacyRegion === region ? legacyAccountId : undefined
+    if (pinned === undefined || pinned === '' || memberIds.includes(pinned)) return undefined
+    return memberIds.includes(replacement) ? pinned : undefined
+  }
+  return await serializeRegionWrite(async () => {
+    const row = service.describe().find(entry => entry.ns === ns)
+    if (row === undefined) return false
+    const section = row.value ?? {}
+    if (outside(section) === undefined) return false
+    await service.mutate(
+      ns,
+      [{ op: 'set', path: ['accounts'], value: nextAccountsSelection(section, region, replacement) }],
+      undefined,
+    )
+    return true
+  })
 }

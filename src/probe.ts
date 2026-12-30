@@ -28,6 +28,7 @@
  */
 
 import type { WorkBuddyCredential } from './auth.ts'
+import { SERVER_ERROR_COOLDOWN_MS } from './account-pool.ts'
 import { classifyUpstreamError, isGatewayAuthRejection } from './upstream.ts'
 
 /**
@@ -426,6 +427,12 @@ export function cooldownOf(input: {
   }
   if (input.outcome === 'model-busy') {
     return { retryAtMs: input.nowMs + MODEL_BUSY_COOLDOWN_MS, retrySource: 'upstream-tips' }
+  }
+  // HTTP 5xx ("上游异常"): give the account an explicit 10-minute cooling
+  // window instead of leaving it to the generic 30-minute exclusion fallback.
+  // Status 0 transport failures are overridden to 60s by their callers.
+  if (input.outcome === 'unavailable') {
+    return { retryAtMs: input.nowMs + SERVER_ERROR_COOLDOWN_MS }
   }
   return {}
 }

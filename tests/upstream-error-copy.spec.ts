@@ -238,7 +238,30 @@ describe('issue #78: a parameter rejection must not read as an exhausted pool', 
     const { message } = await messageOf(shim)
     expect(message).toContain('502 Bad Gateway')
     expect(message).not.toContain('…')
-    expect(message).toContain('上游异常')
+    expect(message).toContain('上游 5xx')
+    expect(message).not.toContain('socket 异常')
+  })
+
+  it('names a socket-level transport failure instead of blaming the upstream', async () => {
+    shim = mount({
+      result: failure(0, 'server', 'transport error: TypeError: fetch failed [UND_ERR_SOCKET]'),
+    })
+    await shim.ready
+
+    const { message } = await messageOf(shim)
+    expect(message).toContain('连接中断（socket 异常）')
+    expect(message).not.toContain('上游 5xx')
+  })
+
+  it('names other transport error codes without collapsing them into 上游异常', async () => {
+    shim = mount({
+      result: failure(0, 'server', 'transport error: TypeError: fetch failed [ECONNRESET]'),
+    })
+    await shim.ready
+
+    const { message } = await messageOf(shim)
+    expect(message).toContain('网络连接失败（ECONNRESET）')
+    expect(message).not.toContain('上游 5xx')
   })
 
   it('leaves the other failure branches untouched', async () => {

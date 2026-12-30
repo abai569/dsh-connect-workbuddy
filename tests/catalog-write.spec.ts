@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { healRegionsField, mergeRegionCatalog, writeRegionCatalog, writeRegionRepricedCatalog } from '../src/catalog-write.ts'
+import {
+  healRegionsField,
+  mergeRegionCatalog,
+  repairOutsideRegionAccountSelection,
+  writeRegionCatalog,
+  writeRegionRepricedCatalog,
+} from '../src/catalog-write.ts'
 import type { HostSettingsService } from '../src/catalog-write.ts'
 import type { WorkBuddyModelInfo } from '../src/catalog.ts'
 
@@ -385,5 +391,55 @@ describe('writeRegionRepricedCatalog: reprice reads under the SAME lock as the w
     const changed = await writeRegionRepricedCatalog(service, 'workbuddy', 'cn', [model('a', 1)])
     expect(changed).toBeUndefined()
     expect(writes).toBe(0)
+  })
+})
+
+describe('repairOutsideRegionAccountSelection: keep the saved pin inside the pool', () => {
+  function serviceWithPin(accounts: Record<string, string>) {
+    let current = sectionOf({ cn: { enabled: true } })
+    const section: Record<string, unknown> = { ...current, accounts }
+    const ops: { op: 'set'; path: readonly string[]; value: unknown }[] = []
+    const service: HostSettingsService = {
+      describe: () => [{ ns: 'workbuddy', value: section }],
+      mutate: async (_ns, next) => {
+        ops.push(...next)
+        for (const op of next) {
+          if (op.path[0] === 'accounts') Object.assign(section.accounts as object, op.value)
+        }
+      },
+    }
+    return { service, ops, section }
+  }
+
+  it('re-points an unchecked saved pin to the pool winner', async () => {
+    const { service, ops, section } = serviceWithPin({ cn: 'old', global: 'acct-gl' })
+    const changed = await repairOutsideRegionAccountSelection(service, 'workbuddy', 'cn', ['new'], 'new')
+    expect(changed).toBe(true)
+    expect(ops).toEqual([{ op: 'set', path: ['accounts'], value: { cn: 'new', global: 'acct-gl' } }])
+    expect((section['accounts'] as Record<string, string>)['cn']).toBe('new')
+  })
+
+  it('never overwrites a saved pin that is still a pool member', async () => {
+    const { service, ops } = serviceWithPin({ cn: 'chosen', global: 'acct-gl' })
+    const changed = await repairOutsideRegionAccountSelection(service, 'workbuddy', 'cn', ['chosen', 'new'], 'new')
+    expect(changed).toBe(false)
+    expect(ops).toEqual([])
+  })
+
+  it('terminates a legacy flat pin for this region too', async () => {
+    const { service, ops } = serviceWithPin({ global: 'acct-gl' })
+    const changed = await repairOutsideRegionAccountSelection(
+      service, 'workbuddy', 'cn', ['new'], 'new', 'old-flat', 'cn',
+    )
+    expect(changed).toBe(true)
+    expect(ops[0]?.value).toEqual({ cn: 'new', global: 'acct-gl' })
+  })
+
+  it('is a no-op for the follow-sign-in sentinel or empty inputs', async () => {
+    const { service, ops } = serviceWithPin({ cn: '' })
+    expect(await repairOutsideRegionAccountSelection(service, 'workbuddy', 'cn', ['new'], 'new')).toBe(false)
+    expect(await repairOutsideRegionAccountSelection(service, 'workbuddy', 'cn', [], 'new')).toBe(false)
+    expect(await repairOutsideRegionAccountSelection(service, 'workbuddy', 'cn', ['new'], '')).toBe(false)
+    expect(ops).toEqual([])
   })
 })

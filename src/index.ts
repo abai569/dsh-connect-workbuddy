@@ -63,6 +63,7 @@ import {
 import {
   clearRegionAccountSelection,
   healRegionsField,
+  repairOutsideRegionAccountSelection,
   writeRegionCatalog,
   writeRegionRepricedCatalog,
   type HostSettingsService,
@@ -170,7 +171,8 @@ import {
   effectiveMembersOf,
   poolExclusionOf,
   rankPool,
-  TRANSPORT_COOLDOWN_MS,
+  SERVER_ERROR_COOLDOWN_MS,
+  SERVER_ERROR_REPROBE_MS,
 } from './account-pool.ts'
 import { readPoolCredits, readPoolProbes, readPoolRotation, writePoolCredits, writePoolProbes, writePoolRotation, reconcilePoolCredits } from './account-pool-store.ts'
 import {
@@ -186,6 +188,13 @@ import {
 } from './auto-checkin.ts'
 import type { AutoCheckinState } from './auto-checkin.ts'
 import { readAutoCheckinState, writeAutoCheckinState } from './auto-checkin-store.ts'
+import {
+  AUTO_REPROBE_IDLE_MS,
+  autoReprobeCandidates,
+  autoReprobeDelayMs,
+  applyServerErrorBench,
+  isServerAnomalyFailure,
+} from './pool-auto-reprobe.ts'
 import { localDay, pruneLedgerFiles, readLedger, writeLedgerDay } from './ledger-store.ts'
 import type { LedgerDay } from './ledger-store.ts'
 import { buildRows, summarize } from './ledger-stats.ts'
@@ -2171,6 +2180,33 @@ export function apply(ctx: Context, config: Config): void {
 
   const stacks = {} as Record<WorkBuddyRegion, WorkBuddyRegionStack>
   /**
+   * Synchronous 10-minute cooling bench for "上游异常" (HTTP 5xx) failures.
+   *
+   * `onAccountFailure` persists the measurement without awaiting it, so a burst
+   * of concurrent requests right after one account hit a 5xx could still read
+   * the previous `ok` from disk and pick that same account again. Marking the
+   * bench here synchronously makes the very next ranking/failover decision see
+   * the cooldown immediately; `recordAccountFailure` writes the same expiry to
+   * the pool store so it survives restarts and shows on the card.
+   */
+  const serverErrorBench: Partial<Record<WorkBuddyRegion, Record<string, number>>> = {}
+  /**
+   * Fixed 2-minute re-probe clock for "上游异常" accounts, independent of
+   * `serverErrorBench`'s 10-minute return-to-pool clock. Failed re-probes
+   * re-arm this at +2 minutes; a successful re-probe clears it and restarts
+   * the 10-minute bench from that success.
+   */
+  const serverAnomalyReprobe: Partial<Record<WorkBuddyRegion, Record<string, number>>> = {}
+  /** Manual "test" success lets the user override the anomaly cooldown early. */
+  function clearServerAnomalyState(region: WorkBuddyRegion, accountId: string): void {
+    const bench = serverErrorBench[region]
+    if (bench !== undefined) delete bench[accountId]
+    const reprobe = serverAnomalyReprobe[region]
+    if (reprobe !== undefined) delete reprobe[accountId]
+    const attempts = autoReprobeAttempts[region]
+    if (attempts !== undefined) delete attempts[accountId]
+  }
+  /**
    * Per-region credit accumulators (issue #320), HOISTED out of the loop below
    * so the usage route — built once, after the loop — can read every region's
    * figures. Declared here rather than inside the loop because the card asks by
@@ -2509,6 +2545,14 @@ export function apply(ctx: Context, config: Config): void {
       // Record what a live request learned, so the NEXT one starts from an
       // account that works instead of re-discovering this failure.
       onAccountFailure: (accountId, failure) => {
+        if (isServerAnomalyFailure(failure)) {
+          const bench = serverErrorBench[region] ?? {}
+          bench[accountId] = Date.now() + SERVER_ERROR_COOLDOWN_MS
+          serverErrorBench[region] = bench
+          const reprobe = serverAnomalyReprobe[region] ?? {}
+          reprobe[accountId] = Date.now() + SERVER_ERROR_REPROBE_MS
+          serverAnomalyReprobe[region] = reprobe
+        }
         void recordAccountFailure(region, accountId, failure)
       },
     })
@@ -4735,6 +4779,7 @@ export function apply(ctx: Context, config: Config): void {
         // Persist the measurements: they are what keeps failover off an account
         // that is known to be limited or rejected.
         await writePoolProbes(region, probeUpdatesOf(rows))
+        for (const row of rows) if (row.result.outcome === 'ok') clearServerAnomalyState(region, row.accountId)
         return rows
       },
       catalog: region => displayModels(current(), region),
@@ -4799,6 +4844,7 @@ export function apply(ctx: Context, config: Config): void {
         // Persist exactly like the batch does, scoped to the one id: the next
         // ranking, failover decision, and table render all read the same file.
         await writePoolProbes(region, probeUpdatesOf([{ accountId, accountName, result }]))
+        if (result.outcome === 'ok') clearServerAnomalyState(region, accountId)
         return { accountId, accountName, result }
       },
       /**
@@ -5133,8 +5179,16 @@ export function apply(ctx: Context, config: Config): void {
    */
   async function localPoolMembers(region: WorkBuddyRegion): Promise<WorkBuddyPoolMember[]> {
     const accounts = await poolMemberAccounts(region)
-    const probes = await readPoolProbes(region)
     const now = Date.now()
+    const bench = serverErrorBench[region]
+    if (bench !== undefined) {
+      for (const [id, until] of Object.entries(bench)) if (until <= now) delete bench[id]
+    }
+    const probes = applyServerErrorBench(
+      await readPoolProbes(region),
+      bench ?? {},
+      now,
+    )
     const credits = creditsSnapshot[region]
     const times = creditsSnapshotAt[region]
     return accounts.map(account => {
@@ -5411,12 +5465,12 @@ export function apply(ctx: Context, config: Config): void {
       body: failure.message,
       ...quotaRefreshAtMs === undefined ? {} : { quotaRefreshAtMs },
     })
-    // A transport failure has no upstream `retryAtMs`, so `cooldownOf` returns
-    // none and ranking would fall back to POOL_UNKNOWN_COOLDOWN_MS (30 min).
-    // Give it the explicit short window instead — enough to stop the next
-    // request re-picking this account, short enough to heal quickly.
-    const retryAtMs = transport
-      ? Date.now() + TRANSPORT_COOLDOWN_MS
+    // "上游异常" covers BOTH HTTP 5xx and genuine `status: 0` fetch failures.
+    // Both get the explicit 10-minute window so the account is not re-picked a
+    // minute later (`transport` was 60s, which made socket faults look like the
+    // cooldown was ignored). Cancelled/local errors already returned above.
+    const retryAtMs = isServerAnomalyFailure(failure)
+      ? Math.max(Date.now() + SERVER_ERROR_COOLDOWN_MS, cooled.retryAtMs ?? 0)
       : cooled.retryAtMs
     const message = failure.message === '' ? '' : redactUpstreamText(failure.message)
     await writePoolProbes(region, {
@@ -5493,6 +5547,23 @@ export function apply(ctx: Context, config: Config): void {
     store.setRotatedAccount(winner?.account.id)
     if ((winner?.account.id ?? '') !== (incumbent ?? '')) {
       void writePoolRotation(region, winner?.account.id ?? '', Date.now())
+    }
+    // Keep the persisted pin inside the pool: if the user unchecked the saved
+    // account, a cleared rotation would otherwise fall back to that out-of-pool
+    // pin and the card would keep naming an account the pool never picks.
+    // Only an out-of-pool pin is rewritten; a hand-picked member stays intact.
+    if (winner !== undefined) {
+      void repairOutsideRegionAccountSelection(
+        hostSettings(),
+        settingsNs,
+        region,
+        prefs.memberAccountIds,
+        winner.account.id,
+        unwrapVolatile(current().accountId),
+        legacyAccountRegion,
+      ).catch(error => {
+        ctx.logger.warn('dsh-connect-workbuddy: aligning the saved account with the pool failed', error)
+      })
     }
   }
 
@@ -5898,6 +5969,129 @@ export function apply(ctx: Context, config: Config): void {
 
   syncAutoCheckin()
   ctx.effect(() => () => { stopAutoCheckin() })
+
+  /* ---------------------------------------------------------------------- *
+   * Automatic re-probe of transiently excluded pool accounts.
+   *
+   * `exclusionOf` re-admits `unavailable` / `failed` / `rate-limited` /
+   * `model-busy` accounts once their cooldown passes, but the stored failure
+   * stayed on disk until the user clicked "测试" — the row then read "未知"
+   * and looked stuck even though the account was eligible again. This timer
+   * re-measures exactly those due accounts with the same probe the manual
+   * test button uses, writes the result through `probeUpdatesOf`, and backs
+   * off on repeated failures.
+   *
+   * `rate-limited` with an upstream `retryAtMs` (6004 free quota) is not
+   * probed before its stated reset time; conclusive states (out-of-credit,
+   * credential-rejected, account-restricted, not-found) are never probed.
+   * The pure rules live in `src/pool-auto-reprobe.ts`.
+   */
+  const autoReprobeRegions: readonly WorkBuddyRegion[] = ['cn', 'global']
+  const autoReprobeTimers: Partial<Record<WorkBuddyRegion, ReturnType<typeof setTimeout>>> = {}
+  const autoReprobeRunning: Partial<Record<WorkBuddyRegion, boolean>> = {}
+  const autoReprobeAttempts: Partial<Record<WorkBuddyRegion, Record<string, number>>> = {}
+
+  async function autoReprobeTick(region: WorkBuddyRegion): Promise<void> {
+    if (autoReprobeRunning[region] === true) return
+    autoReprobeRunning[region] = true
+    try {
+      const prefs = poolPreferencesOf(current(), region)
+      if (!prefs.enabled) return
+      const nowMs = Date.now()
+      const probes = await readPoolProbes(region)
+      const attempts = autoReprobeAttempts[region] ?? {}
+      const anomalyReprobe = serverAnomalyReprobe[region] ?? {}
+      const delayOf = (atMs: number): number => autoReprobeDelayMs(
+        probes, prefs.memberAccountIds, atMs, attempts, undefined, anomalyReprobe,
+      )
+      const candidates = autoReprobeCandidates(
+        probes, prefs.memberAccountIds, nowMs, attempts, undefined, anomalyReprobe,
+      )
+      if (candidates.length === 0) {
+        scheduleAutoReprobe(region, delayOf(nowMs))
+        return
+      }
+      const modelId = regionTargetModel(region)
+      if (modelId === undefined) {
+        scheduleAutoReprobe(region, AUTO_REPROBE_IDLE_MS)
+        return
+      }
+      const wanted = new Set(candidates)
+      const targets = (await poolTargets(region))
+        .filter(target => wanted.has(target.accountId))
+      if (targets.length === 0) {
+        scheduleAutoReprobe(region, AUTO_REPROBE_IDLE_MS)
+        return
+      }
+      const rows = await testAllAccounts(targets, modelId, poolRunnerDeps(region))
+      await writePoolProbes(region, probeUpdatesOf(rows))
+      const bench = serverErrorBench[region] ?? {}
+      const finishedAt = Date.now()
+      for (const row of rows) {
+        if (row.accountId in anomalyReprobe) {
+          if (row.result.outcome === 'ok') {
+            // Success: stop probing and RESTART the 10-minute return-to-pool
+            // clock from this instant.
+            delete anomalyReprobe[row.accountId]
+            bench[row.accountId] = finishedAt + SERVER_ERROR_COOLDOWN_MS
+            delete attempts[row.accountId]
+          } else {
+            // Still broken: fixed 2-minute re-probe, and the 10-minute bench
+            // restarts from this latest failure.
+            anomalyReprobe[row.accountId] = finishedAt + SERVER_ERROR_REPROBE_MS
+            bench[row.accountId] = finishedAt + SERVER_ERROR_COOLDOWN_MS
+            attempts[row.accountId] = 0
+          }
+        } else if (row.result.outcome === 'ok') delete attempts[row.accountId]
+        else attempts[row.accountId] = (attempts[row.accountId] ?? 0) + 1
+      }
+      serverErrorBench[region] = bench
+      serverAnomalyReprobe[region] = anomalyReprobe
+      autoReprobeAttempts[region] = attempts
+      scheduleAutoReprobe(region, autoReprobeDelayMs(
+        await readPoolProbes(region), prefs.memberAccountIds, Date.now(),
+        attempts, undefined, anomalyReprobe,
+      ))
+    } catch (error: unknown) {
+      ctx.logger.warn(`dsh-connect-workbuddy: pool auto re-probe tick failed (${region})`, error)
+      scheduleAutoReprobe(region, AUTO_REPROBE_IDLE_MS)
+    } finally {
+      autoReprobeRunning[region] = false
+    }
+  }
+
+  function scheduleAutoReprobe(region: WorkBuddyRegion, delayMs: number): void {
+    const existing = autoReprobeTimers[region]
+    if (existing !== undefined) clearTimeout(existing)
+    const timer = setTimeout(() => { void autoReprobeTick(region) }, delayMs)
+    timer.unref?.()
+    autoReprobeTimers[region] = timer
+  }
+
+  function syncAutoReprobe(): void {
+    for (const region of autoReprobeRegions) {
+      if (poolPreferencesOf(current(), region).enabled) {
+        if (autoReprobeTimers[region] === undefined) scheduleAutoReprobe(region, 0)
+        continue
+      }
+      const timer = autoReprobeTimers[region]
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        delete autoReprobeTimers[region]
+      }
+    }
+  }
+
+  function stopAutoReprobe(): void {
+    for (const region of autoReprobeRegions) {
+      const timer = autoReprobeTimers[region]
+      if (timer !== undefined) clearTimeout(timer)
+      delete autoReprobeTimers[region]
+    }
+  }
+
+  syncAutoReprobe()
+  ctx.effect(() => () => { stopAutoReprobe() })
 
   /* ---------------------------------------------------------------------- *
    * Scheduled PRICE refresh: multipliers + promotion badges, per region.
@@ -6509,6 +6703,7 @@ export function apply(ctx: Context, config: Config): void {
       // The auto check-in switch lives in the same volatile region slot, so this
       // is also where turning it on or off takes effect — without a restart.
       syncAutoCheckin()
+      syncAutoReprobe()
       // The two growth switches (issue #286) are volatile siblings; re-arm or
       // disarm their timers on the same update so a toggle takes effect at once.
       refreshGrowthSchedules()

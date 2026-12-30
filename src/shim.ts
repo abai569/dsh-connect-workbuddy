@@ -1351,7 +1351,18 @@ function failoverReasonText(failure: WorkBuddyChatResult): string {
     case 'not_found':
       return '模型不可用'
     case 'server':
-      return '上游异常'
+      // `kind: 'server'` covers two very different failures: a real HTTP 5xx
+      // from the gateway, and a `status: 0` transport error where no HTTP
+      // response ever arrived (UND_ERR_SOCKET, ECONNRESET, ENOTFOUND, …).
+      // Calling both "上游异常" hid the socket faults that kept re-triggering
+      // the account-pool failover notice. Name the actual shape instead.
+      if (failure.status === 0) {
+        if (failure.message === 'cancelled before send') return '请求已取消'
+        const code = /\[([A-Z][A-Z0-9_]*)\]/u.exec(failure.message)?.[1]
+        if (code === 'UND_ERR_SOCKET') return '连接中断（socket 异常）'
+        return code === undefined ? '网络连接失败' : `网络连接失败（${code}）`
+      }
+      return '上游 5xx'
     // A request the upstream rejected on its PARAMETERS (issue #78). Deliberately
     // NOT "不可用": the plugin never fails over for this kind, so saying only
     // "unavailable" leaves the reader to guess whether an account or the network
@@ -1516,7 +1527,7 @@ const CHANNEL_EVIDENCE_LIMIT = 4
  * here was the one line of the reply a Chinese reader had to decode.
  */
 function failoverNoticeText(from: string, reason: string): string {
-  return `\n\n> [dsh-connect-workbuddy] 「${from}」${reason}，已改用池中另一个账号回答\n\n`
+  return `\n\n> workbuddy「${from}」${reason}，已改用池中另一个账号回答\n\n`
 }
 
 /** One frame carrying replacement text for a frame whose content was consumed. */
@@ -2419,7 +2430,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
             }
             GLOBAL_FALLBACK_NOTICE_KEYS.set(noticeKey, now)
             const label = quotaFallbackLabel?.(targetModel) ?? targetModel
-            quotaFallbackNotice = `\n\n> [dsh-connect-workbuddy] 免费额度已用完，已自动切换至 ${label} 回答\n\n`
+            quotaFallbackNotice = `\n\n> workbuddy免费额度已用完，已自动切换至 ${label} 回答\n\n`
           }
         }
       }

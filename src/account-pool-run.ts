@@ -20,7 +20,7 @@
  */
 
 import type { WorkBuddyCredential } from './auth.ts'
-import { TRANSPORT_COOLDOWN_MS, type WorkBuddyPoolProbe } from './account-pool.ts'
+import { SERVER_ERROR_COOLDOWN_MS, type WorkBuddyPoolProbe } from './account-pool.ts'
 import type { WorkBuddyProbeResult } from './probe.ts'
 import type { WorkBuddyCheckinStatus } from './upstream.ts'
 
@@ -290,12 +290,12 @@ export function probeUpdatesOf(
   const updates: Record<string, WorkBuddyPoolProbe> = {}
   for (const row of rows) {
     if (isTransportFailure(row.result)) continue
-    // ISSUE #339: a genuine transport failure (the only `status: 0` shape that
-    // survives isTransportFailure now) needs an EXPLICIT short cooldown — without
-    // one, exclusionOf falls back to POOL_UNKNOWN_COOLDOWN_MS (30 min) and one
-    // network blip benches the account. Same window as #337's live path.
+    // A genuine transport failure (the only `status: 0` shape that survives
+    // isTransportFailure now) renders as "上游异常" just like a 5xx, so it gets
+    // the SAME explicit 10-minute cooldown as the live path — long enough to
+    // stop re-picking a broken socket every minute, short enough to auto-recover.
     const retryAtMs = row.result.status === 0
-      ? Date.now() + TRANSPORT_COOLDOWN_MS
+      ? Date.now() + SERVER_ERROR_COOLDOWN_MS
       : row.result.retryAtMs
     updates[row.accountId] = {
       outcome: row.result.outcome,
@@ -336,11 +336,10 @@ export function probeUpdatesOf(
  *
  * ISSUE #339: a REAL network failure (`transport error: … fetch failed`) is no
  * longer dropped here — it is a legitimate measurement of the manual "test"
- * button, and is recorded with an explicit {@link TRANSPORT_COOLDOWN_MS} window
- * by `probeUpdatesOf`. The regex is the one #337 uses for live requests, so the
+ * button, and is recorded with an explicit {@link SERVER_ERROR_COOLDOWN_MS}
+ * window by `probeUpdatesOf`. The regex is the one the live path uses, so the
  * timeout/cancel/local-error shapes stay dropped: persisting THOSE would bench a
- * healthy account for 30 minutes (`POOL_UNKNOWN_COOLDOWN_MS`), since a `status: 0`
- * result carries no upstream `retryAtMs` and nothing re-probes an excluded member.
+ * healthy account for 10 minutes for a fault that never reached the upstream.
  *
  * The distinction has to stay honest in the other direction too: `status >= 500`
  * is NOT a transport failure. The gateway answered, and its answer is a

@@ -320,6 +320,31 @@ export const POOL_UNKNOWN_COOLDOWN_MS = 30 * 60_000
 export const TRANSPORT_COOLDOWN_MS = 60_000
 
 /**
+ * How long a genuine upstream server error (`kind: 'server'`, HTTP 5xx — the
+ * "上游异常" failover notice) benches the account that received it.
+ *
+ * A 5xx is not a statement that the credential is invalid, but re-sending the
+ * next request to the SAME account immediately just reproduces the same upstream
+ * failure and produces another "已改用池中另一个账号回答" notice. Ten minutes is
+ * long enough to get past a gateway hiccup without idling a healthy account for
+ * the generic half-hour fallback; the account is re-probed automatically once
+ * this window passes.
+ */
+export const SERVER_ERROR_COOLDOWN_MS = 10 * 60_000
+
+/**
+ * How soon after an "上游异常" failure (or a failed re-probe) the pool
+ * re-measures that account.
+ *
+ * Independent of {@link SERVER_ERROR_COOLDOWN_MS}: the 2-minute clock decides
+ * WHEN TO PROBE, while the 10-minute clock decides WHEN THE ACCOUNT MAY SERVE
+ * AGAIN. A fixed 2-minute interval (no widening backoff) keeps a broken
+ * account under steady observation without hammering it; once a probe
+ * succeeds, the 10-minute return-to-pool clock restarts from that success.
+ */
+export const SERVER_ERROR_REPROBE_MS = 2 * 60_000
+
+/**
  * How long a MODEL-scoped throttle benches its account.
  *
  * Short on purpose, and THIS is the fix for issue #56.
