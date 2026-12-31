@@ -1,7 +1,7 @@
 # Local patches on top of official dsh-connect-workbuddy 5.43.12
 
 Base: npm `dsh-connect-workbuddy@5.43.12` (baseline commit `8045069`).
-Local fork version: `5.43.20`.
+Local fork version: `5.43.21`.
 
 This file exists so upstream updates can be followed by comparing only this patch commit.
 
@@ -24,6 +24,7 @@ This file exists so upstream updates can be followed by comparing only this patc
   - first re-probe after 2 minutes; failed re-probe every 2 minutes; successful re-probe restarts the 10-minute bench and stops re-probing;
   - non-anomaly transient outcomes keep widening backoff; conclusive outcomes are never re-probed.
 - Saved account repair: when the saved `accounts.<region>` is outside `memberAccountIds`, align it to the pool-selected winner.
+- Free-quota status wording: `rate-limited` probes/results whose upstream body carries business code 6004 display `免费额度已用完` / `Free quota exhausted` in the pool card, composer mark, test result and test log; pool-shortfall and cascade-pause messages make the same distinction. Generic 429 rate limits still display `被限流`.
 
 ## Validation
 
