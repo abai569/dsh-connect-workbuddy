@@ -1,7 +1,7 @@
 # Local patches on top of official dsh-connect-workbuddy 5.43.12
 
 Base: npm `dsh-connect-workbuddy@5.43.12` (baseline commit `8045069`).
-Local fork version: `5.43.22`.
+Local fork version: `5.43.23`.
 
 This file exists so upstream updates can be followed by comparing only this patch commit.
 
@@ -19,6 +19,8 @@ This file exists so upstream updates can be followed by comparing only this patc
   - each candidate model selects its own eligible account; non-6004 errors stop the chain and surface the real error;
   - free-to-free notice `workbuddy「<current>」免费额度已用完，已切换至「<candidate>（免费）」回答`; paid target keeps `workbuddy免费额度已用完，已自动切换至 <label> 回答`;
   - successful switch updates live conversation model pills (composer label) and the default model across the chain; restore after the original model's quota resets returns only auto-switched sessions/default to the original model.
+  - restore guard: never treat another model's `ok` probe (or a stale pre-fallback origin probe) as proof the original model recovered. Restore only from a fresh origin-model `ok` probe, or after the recorded origin reset time by actively probing the original model; a repeated 6004 updates the reset snapshot and re-arms. Manual test success wakes the restore check. Startup reconstruction ignores pre-restart origin probes.
+  - suppress the account-failover notice when the fallback account selection ends on the same account that started the turn; the quota-fallback notice is sufficient.
 - Model-path transport/server failures:
   - on HTTP 5xx or status-0 `fetch failed` / `UND_ERR_SOCKET` / `ECONNRESET`, stop account failover for that model instead of retrying every pool member; only the account that actually failed is cooled;
   - fallback-model candidate attempts record a non-6004 failure against the target account and candidate model id, not the original account/model;
