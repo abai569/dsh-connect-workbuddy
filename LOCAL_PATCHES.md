@@ -1,7 +1,7 @@
 # Local patches on top of official dsh-connect-workbuddy 5.43.12
 
 Base: npm `dsh-connect-workbuddy@5.43.12` (baseline commit `8045069`).
-Local fork version: `5.43.23`.
+Local fork version: `5.43.24`.
 
 This file exists so upstream updates can be followed by comparing only this patch commit.
 
@@ -31,6 +31,7 @@ This file exists so upstream updates can be followed by comparing only this patc
   - non-anomaly transient outcomes keep widening backoff; conclusive outcomes are never re-probed.
 - Saved account repair: when the saved `accounts.<region>` is outside `memberAccountIds`, align it to the pool-selected winner.
 - Free-quota status wording: `rate-limited` probes/results whose upstream body carries business code 6004 display `免费额度已用完` / `Free quota exhausted` in the pool card, composer mark, test result and test log; pool-shortfall and cascade-pause messages make the same distinction. Generic 429 rate limits still display `被限流`.
+- Model discovery stays local: `ctx.llm.registerModelDiscovery` returns the live/saved catalog immediately instead of awaiting upstream `fetchModels` + `fetchModelBusy`; upstream refreshes continue in the background. This prevents the DSH model picker from hanging on `正在加载模型...` (or delaying the next request) for 30–100s when the CN catalog endpoint is slow or resetting.
 
 ## Validation
 
